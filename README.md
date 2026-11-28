@@ -19,9 +19,13 @@ docker compose up --build -d
 
 | 预置 | 容器地址 | 行为 |
 | --- | --- | --- |
-| 正常 | `http://mock-normal:8080` | 立即返回 200 |
+| 正常 | `http://mock-normal:8080` | 立即返回 200，应答带源站连接编号 `conn_id` |
 | 慢响应 | `http://mock-slow:8080` | 约 5 秒后返回 |
+| 写入断连 | `http://mock-drop:8080` | GET 正常；POST/PUT/PATCH/DELETE 时直接断开 TCP |
 | 不可达 | `http://mock-unreachable:8080` | 该端口无监听，连接被拒绝 |
+
+每个源站都会在应答体和 `X-Mock-Connection` 响应头里返回该 TCP 连接的编号
+`conn_id`：多次请求编号相同，即说明网关复用了同一条 HTTP/HTTPS 连接。
 
 在网页“发起试改”里点预置按钮即可填入地址。确认时限默认 60 秒，可通过
 `DEADLINE_MIN_SECONDS` / `DEADLINE_MAX_SECONDS` 调整范围。
@@ -40,9 +44,41 @@ docker compose up --build -d
 
 | 路径 | 用途 |
 | --- | --- |
-| `/mgmt/...` | 管理入口流量。试改期间临时指向候选目标，确认前不落库 |
-| `/app/...` | 业务入口流量，使用已保存的业务目标 |
+| `/mgmt/...` | 管理入口流量。试改期间临时指向候选目标，确认前不落库；一次性连接，不做 keep-alive |
+| `/app/...` | 业务入口流量，使用已保存的业务目标；走有总上限的 keep-alive 连接池 |
 | `/mgmt-trial/<试改编号>/probe?path=/x` | 唯一计入确认的探测路径，绑定当前试改并转发到候选目标 |
+
+## 业务连接池（`/app`）
+
+巡检和发布是高频重复请求，业务入口的转发复用与源站之间的 HTTP/HTTPS
+连接，实现在 `gateway/pool.py` 与 `gateway/forwarding.py`：
+
+- **连接复用**：同一源站（scheme+host+port）的空闲连接被保留并复用，应答头
+  `X-Gateway-Connection-Reused` 为 `1` 表示本次复用了已有连接，`0` 表示新建。
+- **总上限**：`BUSINESS_CONNECTION_LIMIT` 是业务上游连接的硬上限，**建连中、
+  使用中、空闲**的连接都计入同一个总数。池统计可在 `/api/status` 的
+  `business_pool` 字段查看（`total/in_use/idle/waiting/connects/reuses/evictions`）。
+- **转发期间换目标**：值班员在转发进行中从面板保存新业务目标即可。已拿到连接
+  名额的请求继续走原目标；仍在排队等名额的请求在每次被唤醒时重新读取已保存
+  目标，因此改走新目标。应答头 `X-Gateway-Target` 标注该请求实际使用的目标。
+- **满额回收**：总数已满且新目标没有空闲连接时，网关关闭一条**其他旧源站**的
+  空闲连接腾出名额（统计中的 `evictions`），保证换源不会死锁；正在使用的连接
+  不会被强制中断。
+- **排队超时即 503**：请求从入队起等待 `BUSINESS_QUEUE_TIMEOUT_SECONDS`
+  （默认取 `FORWARD_TIMEOUT_SECONDS`）仍未拿到名额，返回 503
+  （`error=upstream_slot_timeout`），过期请求**绝不回源**（不会新建任何上游
+  连接）。排队预算与拿到名额后的 `BUSINESS_SOCKET_TIMEOUT_SECONDS` 单次 socket
+  操作超时相互独立，长时间排队不会挤占实际回源的读写时间。
+- **断连处理**：上游断连时丢弃该连接并释放名额；若失败发生在首个字节发送之前，
+  最多换新连接重试一次（兼容对端静默关闭的空闲 keep-alive 连接，统计
+  `stale_retries`）；**一旦已经开始发送，写请求绝不自动重发**，直接返回 502。
+- **完整应答转发**：读取完整响应体后再把连接归还池中，无 `Content-Length`/
+  `Transfer-Encoding` 分帧的响应不回收连接；上游的真实状态码（含 4xx/5xx）与
+  应答头按原规则原样转发。
+
+面板的“业务连接池”卡片实时显示名额占用与累计计数，“并发试发”可一键发起多个
+并发 `/app` 请求并汇总每个应答的源站连接编号，配合业务目标保存即可观察复用、
+排队换源与满额回收。
 
 JSON 接口（控制台使用，也可用 curl）：
 
@@ -88,13 +124,15 @@ curl -s 'localhost:8000/api/history?limit=20'
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
-pytest -q                       # 35 个自测
+pytest -q                       # 46 个自测
 python wsgi.py                  # 开发时直接跑（默认 :8000，数据库 /data）
 ```
 
 自测使用真实的 Flask 应用、真实 SQLite 文件和本地真实 HTTP 上游，没有 mock
 转发路径；覆盖正常确认、失败/500/超时探测、单笔试改、超时回退、进程重启回退、
-晚到探测隔离、业务改动保留、网关路由、输入校验、单实例锁。
+晚到探测隔离、业务改动保留、网关路由、输入校验、单实例锁，以及业务连接池的
+连接复用、总上限计数、满额换源回收、排队改走新目标、排队超时 503 不回源、
+写入断连不重发、发送前失效只重试一次。
 
 ## 配置项
 
@@ -107,7 +145,10 @@ python wsgi.py                  # 开发时直接跑（默认 :8000，数据库 
 | `DEADLINE_MIN_SECONDS` | `5` | 确认时限下限 |
 | `DEADLINE_MAX_SECONDS` | `300` | 确认时限上限 |
 | `PROBE_TIMEOUT_SECONDS` | `10` | 单次探测超时 |
-| `FORWARD_TIMEOUT_SECONDS` | `20` | 转发请求超时 |
+| `FORWARD_TIMEOUT_SECONDS` | `20` | 管理入口转发请求超时；也是下面两个业务超时的默认值 |
+| `BUSINESS_QUEUE_TIMEOUT_SECONDS` | `20` | 业务请求等待连接名额的最长排队时间，超时返回 503 且不回源 |
+| `BUSINESS_SOCKET_TIMEOUT_SECONDS` | `20` | 业务连接拿到名额后，单次建连/读/写的 socket 操作超时（与排队预算独立） |
+| `BUSINESS_CONNECTION_LIMIT` | `8` | 业务上游连接总上限（建连中+使用中+空闲合并计数） |
 
 ## 目录
 
@@ -116,13 +157,14 @@ gateway/
   app.py             Flask 路由、网页、转发
   trial.py           单笔试改状态机（确认/回退/晚到隔离）
   config_store.py    SQLite 配置与审计
-  forwarding.py      HTTP 转发与探测
+  forwarding.py      HTTP 转发、探测与业务连接池请求逻辑
+  pool.py            有总上限的 keep-alive 业务连接池（名额/排队/回收）
   validation.py      输入校验
   instance_lock.py   单进程锁
   templates/panel.html, static/
-mocks/app.py         预置正常/慢/不可达上游
+mocks/app.py         预置正常/慢/写入断连/不可达上游（带连接编号）
 tests/               自测
-docker-compose.yml   gateway + 三个预置上游
+docker-compose.yml   gateway + 四个预置上游
 ```
 
 ## 已知限制与余项

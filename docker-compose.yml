@@ -13,11 +13,17 @@ services:
       DEADLINE_MAX_SECONDS: ${DEADLINE_MAX_SECONDS:-300}
       PROBE_TIMEOUT_SECONDS: ${PROBE_TIMEOUT_SECONDS:-10}
       FORWARD_TIMEOUT_SECONDS: ${FORWARD_TIMEOUT_SECONDS:-20}
+      # Business pool: max queue wait for a slot, and per-socket I/O timeout.
+      BUSINESS_QUEUE_TIMEOUT_SECONDS: ${BUSINESS_QUEUE_TIMEOUT_SECONDS:-20}
+      BUSINESS_SOCKET_TIMEOUT_SECONDS: ${BUSINESS_SOCKET_TIMEOUT_SECONDS:-20}
+      # Hard ceiling for business upstream connections (connecting+in-use+idle).
+      BUSINESS_CONNECTION_LIMIT: ${BUSINESS_CONNECTION_LIMIT:-8}
     volumes:
       - gateway-data:/data
     depends_on:
       - mock-normal
       - mock-slow
+      - mock-drop
     restart: unless-stopped
     healthcheck:
       test:
@@ -49,6 +55,19 @@ services:
       MOCK_MODE: mock-slow
       PORT: "8080"
       MOCK_SLOW_SECONDS: "5"
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+  # Accepts writes but tears the TCP connection down while answering them,
+  # so the gateway's "drop, free slot, never replay" rule can be observed.
+  mock-drop:
+    build: .
+    image: mgmt-gateway-trial:local
+    command: ["python", "mocks/app.py"]
+    environment:
+      MOCK_MODE: mock-drop
+      PORT: "8080"
     expose:
       - "8080"
     restart: unless-stopped

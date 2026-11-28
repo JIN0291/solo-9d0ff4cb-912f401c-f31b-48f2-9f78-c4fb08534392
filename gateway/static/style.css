@@ -190,7 +190,7 @@ input:disabled { opacity: 0.55; }
 .actions { display: flex; gap: 12px; margin-top: 18px; }
 .actions .btn-primary { flex: 1; }
 
-.business-card { grid-column: 1 / -1; }
+.business-card, .pool-card { grid-column: 1 / -1; }
 .history-card { grid-column: 1 / -1; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }

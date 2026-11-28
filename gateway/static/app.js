@@ -32,6 +32,18 @@ const els = {
   businessInput: document.getElementById("business-input"),
   businessBtn: document.getElementById("business-btn"),
   businessDuringTrial: document.getElementById("business-during-trial"),
+  poolLimit: document.getElementById("pool-limit"),
+  poolTotal: document.getElementById("pool-total"),
+  poolSplit: document.getElementById("pool-split"),
+  poolCounters: document.getElementById("pool-counters"),
+  poolOrigins: document.getElementById("pool-origins"),
+  blastCount: document.getElementById("blast-count"),
+  blastPath: document.getElementById("blast-path"),
+  blastBtn: document.getElementById("blast-btn"),
+  blastResult: document.getElementById("blast-result"),
+  blastPill: document.getElementById("blast-pill"),
+  blastSummary: document.getElementById("blast-summary"),
+  blastBody: document.getElementById("blast-body"),
   historyBody: document.getElementById("history-body"),
   toast: document.getElementById("toast"),
 };
@@ -157,6 +169,20 @@ function renderProbe(probe) {
   els.probeBody.textContent = probe.body_preview || (probe.error ? `错误：${probe.error}` : "（无响应体）");
 }
 
+function renderPoolStats(payload) {
+  const pool = payload.business_pool;
+  if (!pool) return;
+  els.poolLimit.textContent = pool.limit;
+  els.poolTotal.textContent = pool.total;
+  els.poolSplit.textContent = `${pool.in_use} / ${pool.idle} / ${pool.waiting}`;
+  els.poolCounters.textContent =
+    `${pool.connects} / ${pool.reuses} / ${pool.evictions}`;
+  const origins = Object.entries(pool.idle_by_origin || {});
+  els.poolOrigins.textContent = origins.length
+    ? origins.map(([origin, count]) => `${origin} ×${count}`).join("，")
+    : "（无）";
+}
+
 function applyStatus(status) {
   const active = status.active;
   const trial = status.trial;
@@ -244,6 +270,7 @@ async function refresh() {
     if (els.presets.childElementCount === 0) {
       renderPresets(payload.presets || []);
     }
+    renderPoolStats(payload);
     applyStatus(payload.status);
     if (payload.status.active) startTicker(); else stopTicker();
     if (payload.status.active) {
@@ -365,6 +392,63 @@ els.businessForm.addEventListener("submit", async (event) => {
   } finally {
     setBusy(false);
     await refresh();
+  }
+});
+
+// ----------------------------------------------------- concurrent blast test
+
+async function oneBlast(path) {
+  const started = performance.now();
+  try {
+    const response = await fetch(path, { headers: { Accept: "application/json" } });
+    const text = await response.text();
+    let payload = null;
+    try { payload = JSON.parse(text); } catch (_) { /* non-JSON */ }
+    return {
+      ok: response.ok,
+      status: response.status,
+      connId: payload ? payload.conn_id : null,
+      mock: payload ? payload.mock : null,
+      reused: response.headers.get("X-Gateway-Connection-Reused"),
+      target: response.headers.get("X-Gateway-Target"),
+      ms: Math.round(performance.now() - started),
+      error: response.ok ? null : (payload && payload.error) || `HTTP ${response.status}`,
+    };
+  } catch (error) {
+    return { ok: false, status: 0, error: error.message, ms: Math.round(performance.now() - started) };
+  }
+}
+
+els.blastBtn.addEventListener("click", async () => {
+  const count = Math.min(50, Math.max(1, Number(els.blastCount.value) || 1));
+  const rawPath = els.blastPath.value.trim() || "/ping";
+  const path = `/app/${rawPath.replace(/^\/+/, "")}`;
+  els.blastBtn.disabled = true;
+  els.blastBtn.textContent = "试发中…";
+  els.blastResult.hidden = false;
+  els.blastPill.className = "pill pill-trial";
+  els.blastPill.textContent = "进行中";
+  els.blastSummary.textContent = `${count} 个并发请求 → ${path}`;
+  els.blastBody.textContent = "";
+  try {
+    const results = await Promise.all(
+      Array.from({ length: count }, () => oneBlast(path))
+    );
+    const okCount = results.filter((item) => item.ok).length;
+    const connIds = [...new Set(results.map((item) => item.connId).filter((v) => v != null))];
+    const reusedCount = results.filter((item) => item.reused === "1").length;
+    const targets = [...new Set(results.map((item) => item.target).filter(Boolean))];
+    const failures = results.filter((item) => !item.ok);
+    els.blastPill.className = `pill ${failures.length ? "pill-bad" : "pill-ok"}`;
+    els.blastPill.textContent = failures.length ? "含失败请求" : "全部成功";
+    els.blastSummary.textContent =
+      `成功 ${okCount}/${count} · 源站连接编号 ${connIds.join(", ") || "—"}` +
+      `（${connIds.length} 条 TCP 连接）· 复用响应 ${reusedCount} 次 · 目标 ${targets.join(", ") || "—"}`;
+    els.blastBody.textContent = JSON.stringify(results, null, 2);
+    await refresh();
+  } finally {
+    els.blastBtn.disabled = false;
+    els.blastBtn.textContent = "并发试发 /app";
   }
 });
 

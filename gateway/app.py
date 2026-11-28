@@ -12,10 +12,12 @@ from .config_store import ConfigStore
 from .forwarding import (
     HOP_BY_HOP_HEADERS,
     build_upstream_url,
+    request_business_upstream,
     request_headers_for_forwarding,
     request_upstream,
 )
 from .instance_lock import acquire_instance_lock
+from .pool import BusinessConnectionPool
 from .trial import (
     BUSINESS_KEY,
     MANAGEMENT_KEY,
@@ -60,6 +62,29 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
+def _business_limit_env(default: int = 8) -> int:
+    """Parse the hard ceiling on business upstream connections.
+
+    The limit counts every slot: connections being established, in use and
+    idle.  An invalid value falls back to the default rather than failing
+    startup.
+    """
+
+    raw = os.environ.get("BUSINESS_CONNECTION_LIMIT")
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def _positive_float_env(name: str, default: float) -> float:
+    value = _float_env(name, default)
+    return value if value > 0 else default
+
+
 def _parse_presets(raw: Any) -> list[dict[str, str]]:
     if isinstance(raw, str):
         try:
@@ -101,6 +126,19 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         DEADLINE_MAX_SECONDS=_float_env("DEADLINE_MAX_SECONDS", 300.0),
         PROBE_TIMEOUT_SECONDS=_float_env("PROBE_TIMEOUT_SECONDS", 10.0),
         FORWARD_TIMEOUT_SECONDS=_float_env("FORWARD_TIMEOUT_SECONDS", 20.0),
+        # Business queue budget: how long a /app request may wait for a pool
+        # slot.  Defaults to FORWARD_TIMEOUT_SECONDS when not configured.
+        BUSINESS_QUEUE_TIMEOUT_SECONDS=_positive_float_env(
+            "BUSINESS_QUEUE_TIMEOUT_SECONDS",
+            _float_env("FORWARD_TIMEOUT_SECONDS", 20.0),
+        ),
+        # Per-socket operation timeout for pooled business connections.
+        BUSINESS_SOCKET_TIMEOUT_SECONDS=_positive_float_env(
+            "BUSINESS_SOCKET_TIMEOUT_SECONDS",
+            _float_env("FORWARD_TIMEOUT_SECONDS", 20.0),
+        ),
+        BUSINESS_CONNECTION_LIMIT=_business_limit_env(),
+        BUSINESS_SSL_CONTEXT=None,
         JSON_AS_ASCII=False,
         ENFORCE_SINGLE_INSTANCE=True,
     )
@@ -134,9 +172,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         probe_timeout_seconds=float(app.config["PROBE_TIMEOUT_SECONDS"]),
     )
     presets = _parse_presets(app.config["PRESET_TARGETS"])
+    pool = BusinessConnectionPool(
+        int(app.config["BUSINESS_CONNECTION_LIMIT"]),
+        ssl_context=app.config.get("BUSINESS_SSL_CONTEXT"),
+    )
     app.extensions["config_store"] = store
     app.extensions["trial_manager"] = manager
     app.extensions["presets"] = presets
+    app.extensions["business_pool"] = pool
 
     # ------------------------------------------------------------ error shape
 
@@ -176,7 +219,20 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                     "deadline_min_seconds": manager.deadline_min_seconds,
                     "deadline_max_seconds": manager.deadline_max_seconds,
                     "probe_timeout_seconds": manager.probe_timeout_seconds,
+                    "forward_timeout_seconds": float(
+                        app.config["FORWARD_TIMEOUT_SECONDS"]
+                    ),
+                    "business_queue_timeout_seconds": float(
+                        app.config["BUSINESS_QUEUE_TIMEOUT_SECONDS"]
+                    ),
+                    "business_socket_timeout_seconds": float(
+                        app.config["BUSINESS_SOCKET_TIMEOUT_SECONDS"]
+                    ),
+                    "business_connection_limit": int(
+                        app.config["BUSINESS_CONNECTION_LIMIT"]
+                    ),
                 },
+                "business_pool": pool.stats(),
             }
         )
 
@@ -237,6 +293,28 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     # ---------------------------------------------------------- HTTP gateway
 
+    def _relay_headers(
+        upstream_headers: list[tuple[str, str]],
+        *,
+        target: str,
+        route: str,
+        trial_id: str | None,
+        reused: bool = False,
+    ) -> list[tuple[str, str]]:
+        headers: list[tuple[str, str]] = []
+        for key, value in upstream_headers:
+            if key.lower() in HOP_BY_HOP_HEADERS or key.lower() in {
+                "content-length",
+            }:
+                continue
+            headers.append((key, value))
+        headers.append(("X-Gateway-Target", target))
+        headers.append(("X-Gateway-Route", route))
+        headers.append(("X-Gateway-Connection-Reused", "1" if reused else "0"))
+        if trial_id:
+            headers.append(("X-Gateway-Trial", trial_id))
+        return headers
+
     def _proxy(target: str, path: str, *, route: str, trial_id: str | None):
         query = request.query_string.decode("latin-1")
         url = build_upstream_url(target, path, query)
@@ -260,21 +338,73 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 ),
                 502,
             )
-        headers: list[tuple[str, str]] = []
-        for key, value in upstream.headers:
-            if key.lower() in HOP_BY_HOP_HEADERS or key.lower() in {
-                "content-length",
-            }:
-                continue
-            headers.append((key, value))
-        headers.append(("X-Gateway-Target", target))
-        headers.append(("X-Gateway-Route", route))
-        if trial_id:
-            headers.append(("X-Gateway-Trial", trial_id))
         return Response(
             upstream.body,
             status=upstream.status or 502,
-            headers=headers,
+            headers=_relay_headers(
+                upstream.headers,
+                target=target,
+                route=route,
+                trial_id=trial_id,
+            ),
+        )
+
+    def _business_proxy(path: str):
+        """Business route: keep-alive pool with a global connection ceiling."""
+
+        query = request.query_string.decode("latin-1")
+        body = request.get_data() if request.method not in ("GET", "HEAD") else None
+        queue_timeout = float(app.config["BUSINESS_QUEUE_TIMEOUT_SECONDS"])
+        socket_timeout = float(app.config["BUSINESS_SOCKET_TIMEOUT_SECONDS"])
+        # The effective target is chosen inside the pool helper: requests
+        # still queued for a slot pick up a newly saved target, requests that
+        # already hold a slot keep the target they were granted.
+        upstream = request_business_upstream(
+            path,
+            query,
+            pool,
+            manager.business_target,
+            method=request.method,
+            headers=request_headers_for_forwarding(request.headers),
+            body=body or None,
+            timeout=queue_timeout,
+            socket_timeout=socket_timeout,
+        )
+        target = upstream.effective_target or manager.business_target()
+        if upstream.timed_out_waiting:
+            # The request never received a slot and never opened a socket.
+            return (
+                jsonify(
+                    {
+                        "error": "upstream_slot_timeout",
+                        "target": target,
+                        "detail": upstream.error_detail or upstream.error,
+                        "timeout_seconds": queue_timeout,
+                    }
+                ),
+                503,
+            )
+        if upstream.error:
+            return (
+                jsonify(
+                    {
+                        "error": "upstream_unreachable",
+                        "target": target,
+                        "detail": upstream.error_detail or upstream.error,
+                    }
+                ),
+                502,
+            )
+        return Response(
+            upstream.body,
+            status=upstream.status or 502,
+            headers=_relay_headers(
+                upstream.headers,
+                target=target,
+                route="business",
+                trial_id=None,
+                reused=upstream.reused_connection,
+            ),
         )
 
     @app.route("/mgmt/", defaults={"path": ""}, methods=ALL_PROXY_METHODS)
@@ -291,8 +421,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     @app.route("/app/", defaults={"path": ""}, methods=ALL_PROXY_METHODS)
     @app.route("/app/<path:path>", methods=ALL_PROXY_METHODS)
     def business_proxy(path: str):
-        target = manager.business_target()
-        return _proxy(target, path, route="business", trial_id=None)
+        return _business_proxy(path)
 
     return app
 

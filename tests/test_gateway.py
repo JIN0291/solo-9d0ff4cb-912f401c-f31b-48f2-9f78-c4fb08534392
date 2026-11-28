@@ -30,6 +30,7 @@ def upstreams():
     alt = MockServer("alt").__enter__()
     fail = MockServer("fail").__enter__()
     slow = MockServer("slow", delay=2.0).__enter__()
+    drop = MockServer("drop", drop_writes=True).__enter__()
     unreachable_port = free_port()
     try:
         yield {
@@ -37,6 +38,7 @@ def upstreams():
             "alt": alt.url,
             "fail": fail.url,
             "slow": slow.url,
+            "drop": drop.url,
             "unreachable": f"http://127.0.0.1:{unreachable_port}",
         }
     finally:
@@ -44,6 +46,7 @@ def upstreams():
         alt.__exit__(None, None, None)
         fail.__exit__(None, None, None)
         slow.__exit__(None, None, None)
+        drop.__exit__(None, None, None)
 
 
 @pytest.fixture()
@@ -58,10 +61,14 @@ def app(tmp_path, upstreams):
             "DEADLINE_MAX_SECONDS": 60.0,
             "PROBE_TIMEOUT_SECONDS": 3.0,
             "FORWARD_TIMEOUT_SECONDS": 5.0,
+            "BUSINESS_QUEUE_TIMEOUT_SECONDS": 5.0,
+            "BUSINESS_SOCKET_TIMEOUT_SECONDS": 5.0,
+            "BUSINESS_CONNECTION_LIMIT": 4,
             "ENFORCE_SINGLE_INSTANCE": False,
         }
     )
     yield application
+    application.extensions["business_pool"].close()
 
 
 @pytest.fixture()

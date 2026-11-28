@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import http.client
 import logging
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+
+from .pool import (
+    BusinessConnectionPool,
+    PoolConnectError,
+    PoolTimeout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +43,15 @@ class UpstreamResponse:
     body: bytes = b""
     latency_ms: float = 0.0
     error: str | None = None
+    error_detail: str | None = None
+    # The target this request was actually granted for, and whether its
+    # upstream connection was taken from the keep-alive pool.
+    effective_target: str | None = None
+    reused_connection: bool = False
+
+    @property
+    def timed_out_waiting(self) -> bool:
+        return self.error == "pool_slot_timeout"
 
     def header(self, name: str) -> str | None:
         lowered = name.lower()
@@ -189,3 +205,137 @@ def request_headers_for_forwarding(headers: Mapping[str, str]) -> dict[str, str]
             continue
         forwarded[key] = value
     return forwarded
+
+
+# ----------------------------------------------------------- pooled business path
+
+
+class _NonReusableResponse(Exception):
+    """Internal signal: the connection cannot be returned to the pool."""
+
+
+def _selector_of(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    selector = parts.path or "/"
+    if parts.query:
+        selector = f"{selector}?{parts.query}"
+    return selector
+
+
+def _read_full_response(pc, response) -> tuple[list[tuple[str, str]], bytes]:
+    """Read the complete answer so the connection is safe to reuse."""
+
+    headers = [
+        (str(key), str(value)) for key, value in response.getheaders()
+    ]
+    body = response.read()
+    # A framed response has been consumed to the end; without a framing
+    # header the boundary is the connection close, which the pool must not
+    # reuse regardless of how the read ended.
+    framed = any(
+        key.lower() in ("content-length", "transfer-encoding")
+        for key, _ in headers
+    )
+    if not framed:
+        raise _NonReusableResponse()
+    return headers, body
+
+
+def request_business_upstream(
+    path: str,
+    query_string: str,
+    pool: BusinessConnectionPool,
+    target_getter: Callable[[], str],
+    *,
+    method: str = "GET",
+    headers: Mapping[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 20.0,
+    socket_timeout: float | None = None,
+) -> UpstreamResponse:
+    """Forward one business request through the bounded keep-alive pool.
+
+    The full upstream URL is built from the target the request is *granted*
+    inside :meth:`BusinessConnectionPool.acquire`, so a request that waited
+    for a slot always goes to the latest saved target while a request that
+    already held a slot keeps its original target.
+
+    Timeout semantics: ``timeout`` bounds the queue wait for a connection
+    slot (measured from enqueue; an expired request returns
+    ``pool_slot_timeout`` and never opens a socket).  ``socket_timeout`` is
+    the independent per-operation timeout for connect/read/write once a slot
+    is held; it defaults to ``timeout`` when omitted.  The two budgets are
+    deliberately separate, so a request that waited nearly the whole queue
+    budget still gets a full socket timeout against its upstream.
+
+    A transport failure before the first byte is sent may be retried once on
+    a fresh connection (idle keep-alive sockets can be stale).  Once any
+    request bytes have been sent, the failure is terminal: write requests are
+    never replayed.
+    """
+
+    started = time.perf_counter()
+    response = UpstreamResponse(url="")
+    queue_deadline = time.perf_counter() + timeout
+    operation_timeout = socket_timeout if socket_timeout is not None else timeout
+    header_map = dict(headers or {})
+    attempts = 0
+    while True:
+        attempts += 1
+        pc = None
+        reusable = False
+        try:
+            pc, effective_target = pool.acquire(
+                target_getter,
+                queue_deadline,
+                connect_timeout=operation_timeout,
+            )
+            url = build_upstream_url(effective_target, path, query_string)
+            response.url = url
+            response.effective_target = effective_target
+            response.reused_connection = pc.reused
+            pc.reused = False
+            selector = _selector_of(url)
+            # Independent per-socket operation budget once a slot is held.
+            pc.conn.timeout = operation_timeout
+            pc.conn.request(
+                method.upper(), selector, body=body, headers=header_map
+            )
+            upstream = pc.conn.getresponse()
+            response.status = int(upstream.status)
+            try:
+                response.headers, response.body = _read_full_response(pc, upstream)
+            except (http.client.HTTPException, OSError):
+                # The answer was truncated or unframed: drop the connection,
+                # but report the upstream failure rather than retrying (the
+                # request may already have been processed upstream).
+                raise _NonReusableResponse()
+            reusable = True
+            return response
+        except PoolTimeout as exc:
+            response.error = "pool_slot_timeout"
+            response.error_detail = str(exc)
+            return response
+        except PoolConnectError as exc:
+            response.error = str(exc)
+            return response
+        except _NonReusableResponse:
+            response.error = response.error or "upstream_connection_broken"
+            return response
+        except (http.client.HTTPException, OSError) as exc:
+            already_sent = bool(pc is not None and getattr(pc.conn, "gateway_sent", False))
+            if already_sent or attempts >= 2:
+                # Never replay a request whose bytes have left the gateway.
+                response.error = "upstream_connection_broken"
+                response.error_detail = str(exc) or repr(exc)
+                return response
+            logger.info(
+                "业务上游连接在发送前失效（%s），丢弃并换新连接重试一次",
+                exc,
+            )
+            pool.record_stale_retry()
+            continue
+        finally:
+            if pc is not None:
+                pool.release(pc, reusable=reusable)
+            response.latency_ms = (time.perf_counter() - started) * 1000

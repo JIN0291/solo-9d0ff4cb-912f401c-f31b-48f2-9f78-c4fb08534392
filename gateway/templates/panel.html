@@ -109,7 +109,7 @@
 
     <section class="card business-card">
       <h2>业务入口</h2>
-      <p class="hint">业务入口可独立修改，保存后立即生效。管理入口回退不会覆盖这里的改动。</p>
+      <p class="hint">业务入口可独立修改，保存后立即生效。管理入口回退不会覆盖这里的改动。转发期间保存新目标时，已拿到连接名额的请求继续走原目标，仍在排队的请求改走新目标。</p>
       <form id="business-form" class="stack">
         <label class="field">
           <span>业务入口目标</span>
@@ -120,6 +120,37 @@
         <button type="submit" class="btn btn-secondary" id="business-btn">保存业务入口</button>
       </form>
       <p class="hint" id="business-during-trial" hidden></p>
+    </section>
+
+    <section class="card pool-card">
+      <h2>业务连接池（/app）</h2>
+      <dl class="kv compact" id="pool-stats">
+        <div><dt>总上限</dt><dd><code id="pool-limit">—</code></dd></div>
+        <div><dt>已占名额（建连中+使用中+空闲）</dt><dd><code id="pool-total">—</code></dd></div>
+        <div><dt>使用中 / 空闲 / 排队</dt><dd><code id="pool-split">—</code></dd></div>
+        <div><dt>累计新建 / 复用 / 回收</dt><dd><code id="pool-counters">—</code></dd></div>
+        <div><dt>各源站空闲连接</dt><dd><code id="pool-origins">—</code></dd></div>
+      </dl>
+      <div class="probe-box">
+        <h3>并发试发</h3>
+        <div class="probe-row">
+          <input type="number" id="blast-count" min="1" max="50" value="8" title="并发请求数">
+          <input type="text" id="blast-path" value="/ping" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn btn-secondary" id="blast-btn">并发试发 /app</button>
+        </div>
+        <p class="hint">
+          同时发起多个请求，观察应答里的 <code>conn_id</code>（源站连接编号）与
+          <code>X-Gateway-Connection-Reused</code>；编号相同即复用了同一条 HTTP 连接。
+          试发过程中在左侧“业务入口”保存新目标，可验证排队请求改走新目标。
+        </p>
+        <div class="probe-result" id="blast-result" hidden>
+          <div class="probe-status-line">
+            <span class="pill" id="blast-pill"></span>
+            <span id="blast-summary"></span>
+          </div>
+          <pre id="blast-body"></pre>
+        </div>
+      </div>
     </section>
 
     <section class="card history-card">
